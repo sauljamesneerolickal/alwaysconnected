@@ -52,6 +52,32 @@ export class MyDurableObject extends DurableObject {
                 CREATE INDEX IF NOT EXISTS idx_messages_created_at
                 ON messages(created_at);
             `);
+
+            // Initialize participants if they do not already exist.
+            // Existing participant records are preserved.
+            const now = Date.now();
+
+            sql.exec(`
+                INSERT OR IGNORE INTO participants
+                    (id, role, token_hash, active, created_at)
+                VALUES (?, ?, ?, 1, ?);
+            `,
+                "owner",
+                "owner",
+                crypto.randomUUID(),
+                now
+            );
+
+            sql.exec(`
+                INSERT OR IGNORE INTO participants
+                    (id, role, token_hash, active, created_at)
+                VALUES (?, ?, ?, 1, ?);
+            `,
+                "recipient",
+                "recipient",
+                crypto.randomUUID(),
+                now
+            );
         });
     }
 
