@@ -36,6 +36,30 @@
 
     conversation.appendChild(messagesContainer);
 
+    const clearButton = document.createElement("button");
+
+    clearButton.type = "button";
+    clearButton.className = "clear-received";
+    clearButton.textContent = "Clear all received messages";
+    clearButton.title = "Delete all messages you received";
+
+    clearButton.addEventListener(
+        "click",
+        clearReceivedMessages
+    );
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "conversation-toolbar";
+    toolbar.appendChild(clearButton);
+
+    const chatContainer = document.querySelector(".chat-container");
+    const chatHeader = document.querySelector(".chat-header");
+    if (chatContainer && chatHeader) {
+        chatContainer.insertBefore(toolbar, chatHeader);
+    } else {
+        conversation.insertBefore(toolbar, conversation.firstChild);
+    }
+
     let socket;
     let reconnectTimer;
     let manuallyClosed = false;
@@ -172,8 +196,6 @@
     }
 
     async function deleteMessage(messageId) {
-        if (!confirm("Delete this received message?")) return;
-
         try {
             const response = await fetch(
                 `${apiBase}/messages/${encodeURIComponent(messageId)}`,
@@ -190,6 +212,37 @@
         } catch (error) {
             console.error(error);
             alert("Unable to delete this message.");
+        }
+    }
+
+    async function clearReceivedMessages() {
+        try {
+            const response = await fetch(
+                `${apiBase}/messages/received`,
+                { method: "DELETE" }
+            );
+
+            const data = await response.json();
+
+            if (!response.ok || !data.success) {
+                throw new Error(data.error || "Unable to clear messages.");
+            }
+
+            // Remove all received messages from this screen.
+            document.querySelectorAll(
+                ".message.received"
+            ).forEach(element => {
+                element.remove();
+            });
+
+            renderedIds.clear();
+
+            // Reload remaining messages (the ones you sent).
+            await loadMessages();
+
+        } catch (error) {
+            console.error(error);
+            alert("Unable to clear received messages.");
         }
     }
 

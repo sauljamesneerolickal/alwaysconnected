@@ -112,6 +112,28 @@ export class MyDurableObject extends DurableObject {
         return result.rowsWritten > 0;
     }
 
+    deleteAllReceivedMessages(role) {
+        const participantId = getParticipant(role);
+
+        if (!participantId) {
+            throw new Error("Invalid participant");
+        }
+
+        const sql = this.ctx.storage.sql;
+
+        const messages = sql.exec(`
+            SELECT id FROM messages
+            WHERE recipient_id = ?;
+        `, participantId).toArray();
+
+        sql.exec(`
+            DELETE FROM messages
+            WHERE recipient_id = ?;
+        `, participantId);
+
+        return messages.map(message => message.id);
+    }
+
     broadcast(data) {
         const payload = JSON.stringify(data);
 
@@ -201,6 +223,26 @@ export class MyDurableObject extends DurableObject {
                     error: "Unable to send message."
                 }, 400);
             }
+        }
+
+        // Clear all messages received by this participant.
+        if (
+            url.pathname === "/api/messages/received" &&
+            request.method === "DELETE"
+        ) {
+            const deletedIds = this.deleteAllReceivedMessages(role);
+
+            for (const id of deletedIds) {
+                this.broadcast({
+                    type: "deleted",
+                    id
+                });
+            }
+
+            return jsonResponse({
+                success: true,
+                deletedCount: deletedIds.length
+            });
         }
 
         // Delete only messages received by this participant.
