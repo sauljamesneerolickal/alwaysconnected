@@ -25,23 +25,29 @@
     const messagesContainer = document.createElement("div");
     messagesContainer.className = "messages-container";
 
+    const feedback = document.createElement("p");
+    feedback.className = "chat-feedback";
+    feedback.setAttribute("role", "status");
+    feedback.setAttribute("aria-live", "polite");
+
     conversation.innerHTML = `
         <div class="welcome-message">
-            <div class="welcome-icon">♡</div>
-            <h2>You're connected.</h2>
-            <p>A little place for us to stay in touch.</p>
+            <h2>Always connected.</h2>
+            <p>Your conversation is ready.</p>
         </div>
         <div class="date-divider"><span>Conversation</span></div>
     `;
 
     conversation.appendChild(messagesContainer);
+    conversation.appendChild(feedback);
 
     const clearButton = document.createElement("button");
 
     clearButton.type = "button";
     clearButton.className = "clear-received";
-    clearButton.textContent = "Clear all received messages";
+    clearButton.innerHTML = "<span aria-hidden=\"true\">⌫</span> Clear received";
     clearButton.title = "Delete all messages you received";
+    clearButton.setAttribute("aria-label", "Clear all received messages");
 
     clearButton.addEventListener(
         "click",
@@ -52,10 +58,10 @@
     toolbar.className = "conversation-toolbar";
     toolbar.appendChild(clearButton);
 
-    const chatContainer = document.querySelector(".chat-container");
     const chatHeader = document.querySelector(".chat-header");
-    if (chatContainer && chatHeader) {
-        chatContainer.insertBefore(toolbar, chatHeader);
+    const connection = document.querySelector(".connection");
+    if (chatHeader && connection) {
+        chatHeader.insertBefore(toolbar, connection);
     } else {
         conversation.insertBefore(toolbar, conversation.firstChild);
     }
@@ -64,6 +70,26 @@
     let reconnectTimer;
     let manuallyClosed = false;
     const renderedIds = new Set();
+    let feedbackTimer;
+    let lastRenderedSender = null;
+
+    function showFeedback(message, type = "info", persistent = false) {
+        clearTimeout(feedbackTimer);
+        feedback.textContent = message;
+        feedback.dataset.type = type;
+        feedback.classList.add("is-visible");
+
+        if (!persistent) {
+            feedbackTimer = setTimeout(() => {
+                feedback.classList.remove("is-visible");
+            }, 4500);
+        }
+    }
+
+    function hideFeedback() {
+        clearTimeout(feedbackTimer);
+        feedback.classList.remove("is-visible");
+    }
 
     function setConnectionStatus(connected, text) {
         if (connectionText) {
@@ -93,6 +119,9 @@
 
         const wrapper = document.createElement("div");
         wrapper.className = `message ${isSent ? "sent" : "received"}`;
+        if (lastRenderedSender && lastRenderedSender !== message.sender_id) {
+            wrapper.classList.add("sender-change");
+        }
         wrapper.dataset.messageId = message.id;
 
         const bubble = document.createElement("div");
@@ -112,7 +141,8 @@
             const deleteButton = document.createElement("button");
             deleteButton.type = "button";
             deleteButton.className = "message-delete";
-            deleteButton.textContent = "Delete";
+            deleteButton.innerHTML = "<span aria-hidden=\"true\">×</span> Delete";
+            deleteButton.setAttribute("aria-label", "Delete received message");
             deleteButton.addEventListener("click", () => {
                 deleteMessage(message.id);
             });
@@ -122,6 +152,7 @@
 
         wrapper.appendChild(bubble);
         messagesContainer.appendChild(wrapper);
+        lastRenderedSender = message.sender_id;
 
         conversation.scrollTop = conversation.scrollHeight;
     }
@@ -137,6 +168,13 @@
     }
 
     async function loadMessages() {
+        messagesContainer.innerHTML = `
+            <div class="message-loader" role="status">
+                <span class="loader-dot"></span>
+                Loading messages…
+            </div>
+        `;
+
         try {
             const response = await fetch(`${apiBase}/messages`);
 
@@ -148,13 +186,21 @@
 
             messagesContainer.innerHTML = "";
             renderedIds.clear();
+            lastRenderedSender = null;
 
             data.messages.forEach(renderMessage);
 
             conversation.scrollTop = conversation.scrollHeight;
+            hideFeedback();
         } catch (error) {
             console.error(error);
             setConnectionStatus(false, "Unable to load messages");
+            messagesContainer.innerHTML = "";
+            showFeedback(
+                "Messages could not be loaded. Check your connection and refresh.",
+                "error",
+                true
+            );
         }
     }
 
@@ -167,6 +213,7 @@
 
         input.disabled = true;
         if (sendButton) sendButton.disabled = true;
+        showFeedback("Sending message…", "info", true);
 
         try {
             const response = await fetch(`${apiBase}/messages`, {
@@ -185,9 +232,13 @@
 
             renderMessage(data.message);
             input.value = "";
+            showFeedback("Message sent.", "success");
         } catch (error) {
             console.error(error);
-            alert("Message could not be sent. Please try again.");
+            showFeedback(
+                "Message could not be sent. Please try again.",
+                "error"
+            );
         } finally {
             input.disabled = false;
             if (sendButton) sendButton.disabled = false;
@@ -209,9 +260,10 @@
             }
 
             removeMessage(messageId);
+            showFeedback("Message deleted.", "success");
         } catch (error) {
             console.error(error);
-            alert("Unable to delete this message.");
+            showFeedback("Unable to delete this message.", "error");
         }
     }
 
@@ -239,10 +291,11 @@
 
             // Reload remaining messages (the ones you sent).
             await loadMessages();
+            showFeedback("Received messages cleared.", "success");
 
         } catch (error) {
             console.error(error);
-            alert("Unable to clear received messages.");
+            showFeedback("Unable to clear received messages.", "error");
         }
     }
 
