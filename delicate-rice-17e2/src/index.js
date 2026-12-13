@@ -1,20 +1,40 @@
 
 import { DurableObject } from "cloudflare:workers";
 
-/**
- * AlwaysConnected - Main Worker
- *
- * Routes API requests to the chat Durable Object.
- */
-
 const ROOM_NAME = "alwaysconnected";
+
+async function hashToken(token) {
+    const data = new TextEncoder().encode(token);
+    const hash = await crypto.subtle.digest("SHA-256", data);
+
+    return Array.from(new Uint8Array(hash))
+        .map(byte => byte.toString(16).padStart(2, "0"))
+        .join("");
+}
+
+function generateToken() {
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+
+    return btoa(String.fromCharCode(...bytes))
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_")
+        .replace(/=/g, "");
+}
+
+function jsonResponse(data, status = 200) {
+    return Response.json(data, {
+        status,
+        headers: {
+            "Cache-Control": "no-store"
+        }
+    });
+}
 
 export class MyDurableObject extends DurableObject {
 
     constructor(ctx, env) {
         super(ctx, env);
 
-        // Initialize the SQLite database before handling requests.
         this.ctx.blockConcurrencyWhile(async () => {
             const sql = this.ctx.storage.sql;
 
@@ -47,9 +67,6 @@ export class MyDurableObject extends DurableObject {
         });
     }
 
-    /**
-     * Check database initialization.
-     */
     async getHealth() {
         const tables = this.ctx.storage.sql.exec(`
             SELECT name
@@ -69,24 +86,124 @@ export class MyDurableObject extends DurableObject {
             messageCount: messageCount.total
         };
     }
+
+    async initializeParticipants(ownerHash, recipientHash) {
+        const sql = this.ctx.storage.sql;
+
+        const existing = sql.exec(`
+            SELECT COUNT(*) AS total FROM participants;
+        `).one();
+
+        // Initial setup can only happen once.
+        if (existing.total > 0) {
+            return false;
+        }
+
+        const now = Date.now();
+
+        sql.exec(`
+            INSERT INTO participants
+                (id, role, token_hash, active, created_at)
+            VALUES (?, ?, ?, 1, ?);
+        `, "owner", "owner", ownerHash, now);
+
+        sql.exec(`
+            INSERT INTO participants
+                (id, role, token_hash, active, created_at)
+            VALUES (?, ?, ?, 1, ?);
+        `, "recipient", "recipient", recipientHash, now);
+
+        return true;
+    }
 }
 
-/**
- * Main Cloudflare Worker.
- */
 export default {
     async fetch(request, env) {
-
         const url = new URL(request.url);
+
+        // One-time private link generation.
+        if (url.pathname === "/api/setup" && request.method === "POST") {
+
+            if (!env.SETUP_SECRET) {
+                return jsonResponse({
+                    success: false,
+                    error: "Setup secret is not configured"
+                }, 503);
+            }
+
+            const suppliedSecret =
+                request.headers.get("Authorization") || "";
+
+            const expectedSecret = `Bearer ${env.SETUP_SECRET}`;
+
+            if (suppliedSecret.length !== expectedSecret.length) {
+                return jsonResponse({
+                    success: false,
+                    error: "Unauthorized"
+                }, 401);
+            }
+
+            let difference = 0;
+
+            for (let i = 0; i < expectedSecret.length; i++) {
+                difference |= suppliedSecret.charCodeAt(i) ^
+                    expectedSecret.charCodeAt(i);
+            }
+
+            if (difference !== 0) {
+                return jsonResponse({
+                    success: false,
+                    error: "Unauthorized"
+                }, 401);
+            }
+
+            const ownerToken = generateToken();
+            const recipientToken = generateToken();
+
+            const ownerHash = await hashToken(ownerToken);
+            const recipientHash = await hashToken(recipientToken);
+
+            try {
+                const room = env.MY_DURABLE_OBJECT.getByName(ROOM_NAME);
+
+                const created = await room.initializeParticipants(
+                    ownerHash,
+                    recipientHash
+                );
+
+                if (!created) {
+                    return jsonResponse({
+                        success: false,
+                        error: "Private links have already been generated."
+                    }, 409);
+                }
+
+                return jsonResponse({
+                    success: true,
+                    message: "Private links generated successfully.",
+                    links: {
+                        owner: `${url.origin}/#${ownerToken}`,
+                        recipient: `${url.origin}/#${recipientToken}`
+                    }
+                });
+
+            } catch (error) {
+                console.error("Link generation failed:", error);
+
+                return jsonResponse({
+                    success: false,
+                    error: "Unable to generate private links."
+                }, 500);
+            }
+        }
 
         // Database health check.
         if (url.pathname === "/api/health" && request.method === "GET") {
-
             try {
                 const room = env.MY_DURABLE_OBJECT.getByName(ROOM_NAME);
                 const database = await room.getHealth();
 
-                return Response.json({
+                return jsonResponse({
                     success: true,
                     application: "AlwaysConnected",
                     status: "running",
@@ -94,18 +211,18 @@ export default {
                 });
 
             } catch (error) {
-                console.error("Health check failed:", error);
+                console.error(error);
 
-                return Response.json({
+                return jsonResponse({
                     success: false,
                     error: "Database initialization failed"
-                }, { status: 500 });
+                }, 500);
             }
         }
 
-        return Response.json({
+        return jsonResponse({
             success: false,
             error: "API endpoint not found"
-        }, { status: 404 });
+        }, 404);
     }
 };
