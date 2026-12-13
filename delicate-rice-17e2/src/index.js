@@ -125,6 +125,19 @@ export class MyDurableObject extends DurableObject {
 
     async fetch(request) {
         const url = new URL(request.url);
+		 // Database health check.
+    if (url.pathname === "/api/health") {
+        const count = this.ctx.storage.sql.exec(`
+            SELECT COUNT(*) AS total FROM messages;
+        `).one();
+
+        return jsonResponse({
+            success: true,
+            application: "AlwaysConnected",
+            database: "connected",
+            messageCount: count.total
+        });
+    }
         const role = url.searchParams.get("role");
 
         if (!getParticipant(role)) {
