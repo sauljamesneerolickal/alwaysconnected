@@ -1,68 +1,111 @@
+
 import { DurableObject } from "cloudflare:workers";
 
 /**
- * Welcome to Cloudflare Workers! This is your first Durable Objects application.
+ * AlwaysConnected - Main Worker
  *
- * - Run `npm run dev` in your terminal to start a development server
- * - Open a browser tab at http://localhost:8787/ to see your Durable Object in action
- * - Run `npm run deploy` to publish your application
- *
- * Learn more at https://developers.cloudflare.com/durable-objects
+ * Routes API requests to the chat Durable Object.
  */
 
-/**
- * Env provides a mechanism to reference bindings declared in wrangler.jsonc within JavaScript
- *
- * @typedef {Object} Env
- * @property {DurableObjectNamespace} MY_DURABLE_OBJECT - The Durable Object namespace binding
- */
+const ROOM_NAME = "alwaysconnected";
 
-/** A Durable Object's behavior is defined in an exported Javascript class */
 export class MyDurableObject extends DurableObject {
-	/**
-	 * The constructor is invoked once upon creation of the Durable Object, i.e. the first call to
-	 * 	`DurableObjectStub::get` for a given identifier (no-op constructors can be omitted)
-	 *
-	 * @param {DurableObjectState} ctx - The interface for interacting with Durable Object state
-	 * @param {Env} env - The interface to reference bindings declared in wrangler.jsonc
-	 */
-	constructor(ctx, env) {
-		super(ctx, env);
-	}
 
-	/**
-	 * The Durable Object exposes an RPC method sayHello which will be invoked when a Durable
-	 *  Object instance receives a request from a Worker via the same method invocation on the stub
-	 *
-	 * @param {string} name - The name provided to a Durable Object instance from a Worker
-	 * @returns {Promise<string>} The greeting to be sent back to the Worker
-	 */
-	async sayHello(name) {
-		return `Hello, ${name}!`;
-	}
+    constructor(ctx, env) {
+        super(ctx, env);
+
+        // Initialize the SQLite database before handling requests.
+        this.ctx.blockConcurrencyWhile(async () => {
+            const sql = this.ctx.storage.sql;
+
+            sql.exec(`
+                CREATE TABLE IF NOT EXISTS participants (
+                    id TEXT PRIMARY KEY,
+                    role TEXT NOT NULL UNIQUE
+                        CHECK (role IN ('owner', 'recipient')),
+                    token_hash TEXT NOT NULL UNIQUE,
+                    active INTEGER NOT NULL DEFAULT 1
+                        CHECK (active IN (0, 1)),
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS messages (
+                    id TEXT PRIMARY KEY,
+                    sender_id TEXT NOT NULL,
+                    recipient_id TEXT NOT NULL,
+                    content TEXT NOT NULL
+                        CHECK (length(content) BETWEEN 1 AND 2000),
+                    created_at INTEGER NOT NULL,
+                    read_at INTEGER,
+                    FOREIGN KEY (sender_id) REFERENCES participants(id),
+                    FOREIGN KEY (recipient_id) REFERENCES participants(id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_messages_created_at
+                ON messages(created_at);
+            `);
+        });
+    }
+
+    /**
+     * Check database initialization.
+     */
+    async getHealth() {
+        const tables = this.ctx.storage.sql.exec(`
+            SELECT name
+            FROM sqlite_master
+            WHERE type = 'table'
+            AND name IN ('participants', 'messages')
+            ORDER BY name;
+        `).toArray();
+
+        const messageCount = this.ctx.storage.sql.exec(`
+            SELECT COUNT(*) AS total FROM messages;
+        `).one();
+
+        return {
+            database: "connected",
+            tables: tables.map(table => table.name),
+            messageCount: messageCount.total
+        };
+    }
 }
 
+/**
+ * Main Cloudflare Worker.
+ */
 export default {
-	/**
-	 * This is the standard fetch handler for a Cloudflare Worker
-	 *
-	 * @param {Request} request - The request submitted to the Worker from the client
-	 * @param {Env} env - The interface to reference bindings declared in wrangler.jsonc
-	 * @param {ExecutionContext} ctx - The execution context of the Worker
-	 * @returns {Promise<Response>} The response to be sent back to the client
-	 */
-	async fetch(request, env, ctx) {
-		// Create a stub to open a communication channel with the Durable Object
-		// instance named "foo".
-		//
-		// Requests from all Workers to the Durable Object instance named "foo"
-		// will go to a single remote Durable Object instance.
-		const stub = env.MY_DURABLE_OBJECT.getByName("foo");
+    async fetch(request, env) {
 
-		// Call the `sayHello()` RPC method on the stub to invoke the method on
-		// the remote Durable Object instance.
-		const greeting = await stub.sayHello("world");
+        const url = new URL(request.url);
 
-		return new Response(greeting);
-	}
+        // Database health check.
+        if (url.pathname === "/api/health" && request.method === "GET") {
+
+            try {
+                const room = env.MY_DURABLE_OBJECT.getByName(ROOM_NAME);
+                const database = await room.getHealth();
+
+                return Response.json({
+                    success: true,
+                    application: "AlwaysConnected",
+                    status: "running",
+                    database
+                });
+
+            } catch (error) {
+                console.error("Health check failed:", error);
+
+                return Response.json({
+                    success: false,
+                    error: "Database initialization failed"
+                }, { status: 500 });
+            }
+        }
+
+        return Response.json({
+            success: false,
+            error: "API endpoint not found"
+        }, { status: 404 });
+    }
 };
