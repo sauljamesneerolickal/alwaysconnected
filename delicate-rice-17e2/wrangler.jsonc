@@ -8,8 +8,8 @@
 	"main": "src/index.js",
 	"compatibility_date": "2026-12-08",
 	"assets": {
-		// The path to the directory containing the `index.html` file to be served at `/`
-		"directory": "./public"
+    "directory": "./public",
+    "binding": "ASSETS"
 	},
 	"durable_objects": {
 		"bindings": [
