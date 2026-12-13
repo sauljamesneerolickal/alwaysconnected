@@ -3,24 +3,6 @@ import { DurableObject } from "cloudflare:workers";
 
 const ROOM_NAME = "alwaysconnected";
 
-async function hashToken(token) {
-    const data = new TextEncoder().encode(token);
-    const hash = await crypto.subtle.digest("SHA-256", data);
-
-    return Array.from(new Uint8Array(hash))
-        .map(byte => byte.toString(16).padStart(2, "0"))
-        .join("");
-}
-
-function generateToken() {
-    const bytes = crypto.getRandomValues(new Uint8Array(32));
-
-    return btoa(String.fromCharCode(...bytes))
-        .replace(/\+/g, "-")
-        .replace(/\//g, "_")
-        .replace(/=/g, "");
-}
-
 function jsonResponse(data, status = 200) {
     return Response.json(data, {
         status,
@@ -30,8 +12,13 @@ function jsonResponse(data, status = 200) {
     });
 }
 
-export class MyDurableObject extends DurableObject {
+function getParticipant(role) {
+    if (role === "owner") return "owner";
+    if (role === "recipient") return "recipient";
+    return null;
+}
 
+export class MyDurableObject extends DurableObject {
     constructor(ctx, env) {
         super(ctx, env);
 
@@ -67,53 +54,221 @@ export class MyDurableObject extends DurableObject {
         });
     }
 
-    async getHealth() {
-        const tables = this.ctx.storage.sql.exec(`
-            SELECT name
-            FROM sqlite_master
-            WHERE type = 'table'
-            AND name IN ('participants', 'messages')
-            ORDER BY name;
+    getMessages() {
+        return this.ctx.storage.sql.exec(`
+            SELECT id, sender_id, recipient_id, content, created_at
+            FROM messages
+            ORDER BY created_at ASC;
         `).toArray();
-
-        const messageCount = this.ctx.storage.sql.exec(`
-            SELECT COUNT(*) AS total FROM messages;
-        `).one();
-
-        return {
-            database: "connected",
-            tables: tables.map(table => table.name),
-            messageCount: messageCount.total
-        };
     }
 
-    async initializeParticipants(ownerHash, recipientHash) {
-        const sql = this.ctx.storage.sql;
+    sendMessage(role, content) {
+        const senderId = getParticipant(role);
 
-        const existing = sql.exec(`
-            SELECT COUNT(*) AS total FROM participants;
-        `).one();
-
-        // Initial setup can only happen once.
-        if (existing.total > 0) {
-            return false;
+        if (!senderId) {
+            throw new Error("Invalid participant");
         }
 
-        const now = Date.now();
+        const recipientId =
+            senderId === "owner" ? "recipient" : "owner";
 
-        sql.exec(`
-            INSERT INTO participants
-                (id, role, token_hash, active, created_at)
-            VALUES (?, ?, ?, 1, ?);
-        `, "owner", "owner", ownerHash, now);
+        const message = {
+            id: crypto.randomUUID(),
+            sender_id: senderId,
+            recipient_id: recipientId,
+            content,
+            created_at: Date.now()
+        };
 
-        sql.exec(`
-            INSERT INTO participants
-                (id, role, token_hash, active, created_at)
-            VALUES (?, ?, ?, 1, ?);
-        `, "recipient", "recipient", recipientHash, now);
+        this.ctx.storage.sql.exec(`
+            INSERT INTO messages
+                (id, sender_id, recipient_id, content, created_at)
+            VALUES (?, ?, ?, ?, ?);
+        `,
+            message.id,
+            message.sender_id,
+            message.recipient_id,
+            message.content,
+            message.created_at
+        );
 
-        return true;
+        return message;
+    }
+
+    deleteReceivedMessage(role, messageId) {
+        const participantId = getParticipant(role);
+
+        if (!participantId) {
+            throw new Error("Invalid participant");
+        }
+
+        const result = this.ctx.storage.sql.exec(`
+            DELETE FROM messages
+            WHERE id = ?
+            AND recipient_id = ?;
+        `, messageId, participantId);
+
+        return result.rowsWritten > 0;
+    }
+
+    broadcast(data) {
+        const payload = JSON.stringify(data);
+
+        for (const socket of this.ctx.getWebSockets()) {
+            try {
+                socket.send(payload);
+            } catch (error) {
+                console.error("WebSocket broadcast failed:", error);
+            }
+        }
+    }
+
+    async fetch(request) {
+        const url = new URL(request.url);
+        const role = url.searchParams.get("role");
+
+        if (!getParticipant(role)) {
+            return jsonResponse({
+                success: false,
+                error: "Invalid participant"
+            }, 403);
+        }
+
+        // Retrieve all messages.
+        if (url.pathname === "/api/messages" &&
+            request.method === "GET") {
+
+            return jsonResponse({
+                success: true,
+                messages: this.getMessages()
+            });
+        }
+
+        // Send a message.
+        if (url.pathname === "/api/messages" &&
+            request.method === "POST") {
+
+            try {
+                const body = await request.json();
+                const content =
+                    typeof body.content === "string"
+                        ? body.content.trim()
+                        : "";
+
+                if (!content || content.length > 2000) {
+                    return jsonResponse({
+                        success: false,
+                        error: "Message must contain 1–2000 characters."
+                    }, 400);
+                }
+
+                const message = this.sendMessage(role, content);
+
+                this.broadcast({
+                    type: "message",
+                    message
+                });
+
+                return jsonResponse({
+                    success: true,
+                    message
+                }, 201);
+
+            } catch (error) {
+                console.error("Message sending failed:", error);
+
+                return jsonResponse({
+                    success: false,
+                    error: "Unable to send message."
+                }, 400);
+            }
+        }
+
+        // Delete only a message received by this participant.
+        if (url.pathname.startsWith("/api/messages/") &&
+            request.method === "DELETE") {
+
+            const messageId =
+                decodeURIComponent(url.pathname.split("/").pop());
+
+            if (!messageId || messageId.length > 100) {
+                return jsonResponse({
+                    success: false,
+                    error: "Invalid message ID."
+                }, 400);
+            }
+
+            const deleted = this.deleteReceivedMessage(
+                role,
+                messageId
+            );
+
+            if (!deleted) {
+                return jsonResponse({
+                    success: false,
+                    error: "Message not found or cannot be deleted."
+                }, 404);
+            }
+
+            this.broadcast({
+                type: "deleted",
+                id: messageId
+            });
+
+            return jsonResponse({
+                success: true,
+                message: "Message deleted."
+            });
+        }
+
+        // Real-time WebSocket connection.
+        if (url.pathname === "/api/ws") {
+            if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+                return jsonResponse({
+                    success: false,
+                    error: "WebSocket upgrade required."
+                }, 426);
+            }
+
+            const pair = new WebSocketPair();
+            const client = pair[0];
+            const server = pair[1];
+
+            this.ctx.acceptWebSocket(server);
+
+            return new Response(null, {
+                status: 101,
+                webSocket: client
+            });
+        }
+
+        // Database health check.
+        if (url.pathname === "/api/health") {
+            const count = this.ctx.storage.sql.exec(`
+                SELECT COUNT(*) AS total FROM messages;
+            `).one();
+
+            return jsonResponse({
+                success: true,
+                application: "AlwaysConnected",
+                database: "connected",
+                messageCount: count.total
+            });
+        }
+
+        return jsonResponse({
+            success: false,
+            error: "API endpoint not found."
+        }, 404);
+    }
+
+    webSocketMessage() {
+        // Messages are sent through the HTTP API.
+        // WebSockets distribute updates to connected browsers.
+    }
+
+    webSocketClose() {
+        // Cloudflare manages the closed connection.
     }
 }
 
@@ -121,108 +276,27 @@ export default {
     async fetch(request, env) {
         const url = new URL(request.url);
 
-        // One-time private link generation.
-        if (url.pathname === "/api/setup" && request.method === "POST") {
-
-            if (!env.SETUP_SECRET) {
-                return jsonResponse({
-                    success: false,
-                    error: "Setup secret is not configured"
-                }, 503);
-            }
-
-            const suppliedSecret =
-                request.headers.get("Authorization") || "";
-
-            const expectedSecret = `Bearer ${env.SETUP_SECRET}`;
-
-            if (suppliedSecret.length !== expectedSecret.length) {
-                return jsonResponse({
-                    success: false,
-                    error: "Unauthorized"
-                }, 401);
-            }
-
-            let difference = 0;
-
-            for (let i = 0; i < expectedSecret.length; i++) {
-                difference |= suppliedSecret.charCodeAt(i) ^
-                    expectedSecret.charCodeAt(i);
-            }
-
-            if (difference !== 0) {
-                return jsonResponse({
-                    success: false,
-                    error: "Unauthorized"
-                }, 401);
-            }
-
-            const ownerToken = generateToken();
-            const recipientToken = generateToken();
-
-            const ownerHash = await hashToken(ownerToken);
-            const recipientHash = await hashToken(recipientToken);
-
-            try {
-                const room = env.MY_DURABLE_OBJECT.getByName(ROOM_NAME);
-
-                const created = await room.initializeParticipants(
-                    ownerHash,
-                    recipientHash
-                );
-
-                if (!created) {
-                    return jsonResponse({
-                        success: false,
-                        error: "Private links have already been generated."
-                    }, 409);
-                }
-
-                return jsonResponse({
-                    success: true,
-                    message: "Private links generated successfully.",
-                    links: {
-                        owner: `${url.origin}/#${ownerToken}`,
-                        recipient: `${url.origin}/#${recipientToken}`
-                    }
-                });
-
-            } catch (error) {
-                console.error("Link generation failed:", error);
-
-                return jsonResponse({
-                    success: false,
-                    error: "Unable to generate private links."
-                }, 500);
-            }
+        // Send API requests to the shared chat room.
+        if (url.pathname.startsWith("/api/")) {
+            const room = env.MY_DURABLE_OBJECT.getByName(ROOM_NAME);
+            return room.fetch(request);
         }
 
-        // Database health check.
-        if (url.pathname === "/api/health" && request.method === "GET") {
-            try {
-                const room = env.MY_DURABLE_OBJECT.getByName(ROOM_NAME);
-                const database = await room.getHealth();
+        // Both numeric routes open the same chat interface.
+        if (
+            url.pathname === "/" ||
+            url.pathname === "/7560" ||
+            url.pathname === "/8281"
+        ) {
+            const assetUrl = new URL("/", url);
 
-                return jsonResponse({
-                    success: true,
-                    application: "AlwaysConnected",
-                    status: "running",
-                    database
-                });
-
-            } catch (error) {
-                console.error(error);
-
-                return jsonResponse({
-                    success: false,
-                    error: "Database initialization failed"
-                }, 500);
-            }
+            return env.ASSETS.fetch(
+                new Request(assetUrl, request)
+            );
         }
 
-        return jsonResponse({
-            success: false,
-            error: "API endpoint not found"
-        }, 404);
+        return new Response("Not Found", {
+            status: 404
+        });
     }
 };
