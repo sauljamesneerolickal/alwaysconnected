@@ -33,13 +33,7 @@
     feedback.setAttribute("role", "status");
     feedback.setAttribute("aria-live", "polite");
 
-    conversation.innerHTML = `
-        <div class="welcome-message">
-            <h2>Always connected.</h2>
-            <p>Your conversation is ready.</p>
-        </div>
-        <div class="date-divider"><span>Conversation</span></div>
-    `;
+    conversation.innerHTML = "";
 
     conversation.appendChild(messagesContainer);
     conversation.appendChild(feedback);
@@ -47,14 +41,14 @@
     const clearButton = document.createElement("button");
 
     clearButton.type = "button";
-    clearButton.className = "clear-received";
-    clearButton.innerHTML = "<span aria-hidden=\"true\">⌫</span> Clear received";
-    clearButton.title = "Delete all messages you received";
-    clearButton.setAttribute("aria-label", "Clear all received messages");
+    clearButton.className = "clear-my-chat";
+    clearButton.innerHTML = "<span aria-hidden=\"true\">⌫</span> Clear My Chat";
+    clearButton.title = "Clear this chat from your screen";
+    clearButton.setAttribute("aria-label", "Clear My Chat");
 
     clearButton.addEventListener(
         "click",
-        clearReceivedMessages
+        clearMyChat
     );
 
     const toolbar = document.createElement("div");
@@ -116,58 +110,50 @@
     function renderMessage(message) {
         if (renderedIds.has(message.id)) return;
 
+        const isSystemMessage = message.message_type === "system";
+
+        // System messages belong only to their intended recipient.
+        if (isSystemMessage && message.recipient_id !== role) return;
+
         renderedIds.add(message.id);
 
         const isSent = message.sender_id === role;
 
         const wrapper = document.createElement("div");
-        wrapper.className = `message ${isSent ? "sent" : "received"}`;
-        if (lastRenderedSender && lastRenderedSender !== message.sender_id) {
+        wrapper.className = isSystemMessage
+            ? "system-notification"
+            : `message ${isSent ? "sent" : "received"}`;
+        if (
+            !isSystemMessage &&
+            lastRenderedSender &&
+            lastRenderedSender !== message.sender_id
+        ) {
             wrapper.classList.add("sender-change");
         }
         wrapper.dataset.messageId = message.id;
 
         const bubble = document.createElement("div");
-        bubble.className = "bubble";
+        bubble.className = isSystemMessage
+            ? "system-notification-content"
+            : "bubble";
 
         const content = document.createElement("div");
         content.textContent = message.content;
 
-        const timestamp = document.createElement("span");
-        timestamp.className = "timestamp";
-        timestamp.textContent = formatTime(message.created_at);
-
-        bubble.append(content, timestamp);
-
-        // Only the participant who received this message can delete it.
-        if (message.recipient_id === role) {
-            const deleteButton = document.createElement("button");
-            deleteButton.type = "button";
-            deleteButton.className = "message-delete";
-            deleteButton.innerHTML = "<span aria-hidden=\"true\">×</span> Delete";
-            deleteButton.setAttribute("aria-label", "Delete received message");
-            deleteButton.addEventListener("click", () => {
-                deleteMessage(message.id);
-            });
-
-            bubble.appendChild(deleteButton);
+        if (!isSystemMessage) {
+            const timestamp = document.createElement("span");
+            timestamp.className = "timestamp";
+            timestamp.textContent = formatTime(message.created_at);
+            bubble.append(content, timestamp);
+        } else {
+            bubble.append(content);
         }
 
         wrapper.appendChild(bubble);
         messagesContainer.appendChild(wrapper);
-        lastRenderedSender = message.sender_id;
+        lastRenderedSender = isSystemMessage ? null : message.sender_id;
 
         conversation.scrollTop = conversation.scrollHeight;
-    }
-
-    function removeMessage(messageId) {
-        const element = messagesContainer.querySelector(
-            `[data-message-id="${CSS.escape(messageId)}"]`
-        );
-
-        if (element) element.remove();
-
-        renderedIds.delete(messageId);
     }
 
     async function loadMessages() {
@@ -249,56 +235,31 @@
         }
     }
 
-    async function deleteMessage(messageId) {
+    async function clearMyChat() {
+        clearButton.disabled = true;
+        messagesContainer.innerHTML = "";
+        renderedIds.clear();
+        lastRenderedSender = null;
+        hideFeedback();
+
         try {
             const response = await fetch(
-                `${apiBase}/messages/${encodeURIComponent(messageId)}`,
+                `${apiBase}/chat`,
                 { method: "DELETE" }
             );
 
             const data = await response.json();
 
             if (!response.ok || !data.success) {
-                throw new Error(data.error || "Unable to delete message.");
+                throw new Error(data.error || "Unable to clear chat.");
             }
 
-            removeMessage(messageId);
-            showFeedback("Message deleted.", "success");
         } catch (error) {
             console.error(error);
-            showFeedback("Unable to delete this message.", "error");
-        }
-    }
-
-    async function clearReceivedMessages() {
-        try {
-            const response = await fetch(
-                `${apiBase}/messages/received`,
-                { method: "DELETE" }
-            );
-
-            const data = await response.json();
-
-            if (!response.ok || !data.success) {
-                throw new Error(data.error || "Unable to clear messages.");
-            }
-
-            // Remove all received messages from this screen.
-            document.querySelectorAll(
-                ".message.received"
-            ).forEach(element => {
-                element.remove();
-            });
-
-            renderedIds.clear();
-
-            // Reload remaining messages (the ones you sent).
             await loadMessages();
-            showFeedback("Received messages cleared.", "success");
-
-        } catch (error) {
-            console.error(error);
-            showFeedback("Unable to clear received messages.", "error");
+            showFeedback("Unable to clear your chat.", "error");
+        } finally {
+            clearButton.disabled = false;
         }
     }
 
@@ -326,9 +287,6 @@
                     renderMessage(data.message);
                 }
 
-                if (data.type === "deleted") {
-                    removeMessage(data.id);
-                }
             } catch (error) {
                 console.error("Invalid WebSocket message", error);
             }

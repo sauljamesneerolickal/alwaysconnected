@@ -43,15 +43,36 @@ export class MyDurableObject extends DurableObject {
                     recipient_id TEXT NOT NULL,
                     content TEXT NOT NULL
                         CHECK (length(content) BETWEEN 1 AND 2000),
+                    message_type TEXT NOT NULL DEFAULT 'message'
+                        CHECK (message_type IN ('message', 'system')),
                     created_at INTEGER NOT NULL,
                     read_at INTEGER,
                     FOREIGN KEY (sender_id) REFERENCES participants(id),
                     FOREIGN KEY (recipient_id) REFERENCES participants(id)
                 );
 
+                CREATE TABLE IF NOT EXISTS chat_clears (
+                    participant_id TEXT PRIMARY KEY,
+                    cleared_at INTEGER NOT NULL,
+                    FOREIGN KEY (participant_id) REFERENCES participants(id)
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_messages_created_at
                 ON messages(created_at);
             `);
+
+            // Add the message type to databases created before Clear My Chat.
+            const columns = sql.exec("PRAGMA table_info(messages);").toArray();
+            const hasMessageType = columns.some(
+                column => column.name === "message_type"
+            );
+
+            if (!hasMessageType) {
+                sql.exec(`
+                    ALTER TABLE messages
+                    ADD COLUMN message_type TEXT NOT NULL DEFAULT 'message';
+                `);
+            }
 
             // Initialize participants if they do not already exist.
             // Existing participant records are preserved.
@@ -81,12 +102,63 @@ export class MyDurableObject extends DurableObject {
         });
     }
 
-    getMessages() {
+    getMessages(role) {
+        const participantId = getParticipant(role);
+
+        if (!participantId) {
+            throw new Error("Invalid participant");
+        }
+
         return this.ctx.storage.sql.exec(`
-            SELECT id, sender_id, recipient_id, content, created_at
+            SELECT id, sender_id, recipient_id, content, message_type, created_at
             FROM messages
+            WHERE created_at > COALESCE(
+                (SELECT cleared_at FROM chat_clears WHERE participant_id = ?),
+                0
+            )
+            AND (
+                message_type = 'message'
+                OR recipient_id = ?
+            )
             ORDER BY created_at ASC;
-        `).toArray();
+        `, participantId, participantId).toArray();
+    }
+
+    getNextTimestamp() {
+        const newestMessage = this.ctx.storage.sql.exec(`
+            SELECT MAX(created_at) AS latest FROM messages;
+        `).one();
+
+        return Math.max(
+            Date.now(),
+            Number(newestMessage.latest || 0) + 1
+        );
+    }
+
+    createMessage(senderId, recipientId, content, messageType = "message") {
+        const message = {
+            id: crypto.randomUUID(),
+            sender_id: senderId,
+            recipient_id: recipientId,
+            content,
+            message_type: messageType,
+            created_at: this.getNextTimestamp()
+        };
+
+        this.ctx.storage.sql.exec(`
+            INSERT INTO messages
+                (id, sender_id, recipient_id, content, message_type, created_at)
+            VALUES (?, ?, ?, ?, ?, ?);
+        `,
+            message.id,
+            message.sender_id,
+            message.recipient_id,
+            message.content,
+            message.message_type,
+            message.created_at
+        );
+
+        return message;
     }
 
     sendMessage(role, content) {
@@ -99,65 +171,34 @@ export class MyDurableObject extends DurableObject {
         const recipientId =
             senderId === "owner" ? "recipient" : "owner";
 
-        const message = {
-            id: crypto.randomUUID(),
-            sender_id: senderId,
-            recipient_id: recipientId,
-            content,
-            created_at: Date.now()
-        };
+        return this.createMessage(senderId, recipientId, content);
+    }
+
+    clearMyChat(role) {
+        const participantId = getParticipant(role);
+
+        if (!participantId) {
+            throw new Error("Invalid participant");
+        }
+
+        const clearedAt = this.getNextTimestamp();
 
         this.ctx.storage.sql.exec(`
-            INSERT INTO messages
-                (id, sender_id, recipient_id, content, created_at)
-            VALUES (?, ?, ?, ?, ?);
-        `,
-            message.id,
-            message.sender_id,
-            message.recipient_id,
-            message.content,
-            message.created_at
+            INSERT INTO chat_clears (participant_id, cleared_at)
+            VALUES (?, ?)
+            ON CONFLICT(participant_id) DO UPDATE SET
+                cleared_at = excluded.cleared_at;
+        `, participantId, clearedAt);
+
+        const otherParticipant =
+            participantId === "owner" ? "recipient" : "owner";
+
+        return this.createMessage(
+            participantId,
+            otherParticipant,
+            "The other person cleared their chat.",
+            "system"
         );
-
-        return message;
-    }
-
-    deleteReceivedMessage(role, messageId) {
-        const participantId = getParticipant(role);
-
-        if (!participantId) {
-            throw new Error("Invalid participant");
-        }
-
-        const result = this.ctx.storage.sql.exec(`
-            DELETE FROM messages
-            WHERE id = ?
-            AND recipient_id = ?;
-        `, messageId, participantId);
-
-        return result.rowsWritten > 0;
-    }
-
-    deleteAllReceivedMessages(role) {
-        const participantId = getParticipant(role);
-
-        if (!participantId) {
-            throw new Error("Invalid participant");
-        }
-
-        const sql = this.ctx.storage.sql;
-
-        const messages = sql.exec(`
-            SELECT id FROM messages
-            WHERE recipient_id = ?;
-        `, participantId).toArray();
-
-        sql.exec(`
-            DELETE FROM messages
-            WHERE recipient_id = ?;
-        `, participantId);
-
-        return messages.map(message => message.id);
     }
 
     broadcast(data) {
@@ -205,7 +246,7 @@ export class MyDurableObject extends DurableObject {
         ) {
             return jsonResponse({
                 success: true,
-                messages: this.getMessages()
+                messages: this.getMessages(role)
             });
         }
 
@@ -251,61 +292,21 @@ export class MyDurableObject extends DurableObject {
             }
         }
 
-        // Clear all messages received by this participant.
+        // Clear only this participant's view of the shared conversation.
         if (
-            url.pathname === "/api/messages/received" &&
+            url.pathname === "/api/chat" &&
             request.method === "DELETE"
         ) {
-            const deletedIds = this.deleteAllReceivedMessages(role);
-
-            for (const id of deletedIds) {
-                this.broadcast({
-                    type: "deleted",
-                    id
-                });
-            }
-
-            return jsonResponse({
-                success: true,
-                deletedCount: deletedIds.length
-            });
-        }
-
-        // Delete only messages received by this participant.
-        if (
-            url.pathname.startsWith("/api/messages/") &&
-            request.method === "DELETE"
-        ) {
-            const messageId =
-                decodeURIComponent(url.pathname.split("/").pop());
-
-            if (!messageId || messageId.length > 100) {
-                return jsonResponse({
-                    success: false,
-                    error: "Invalid message ID."
-                }, 400);
-            }
-
-            const deleted = this.deleteReceivedMessage(
-                role,
-                messageId
-            );
-
-            if (!deleted) {
-                return jsonResponse({
-                    success: false,
-                    error: "Message not found or cannot be deleted."
-                }, 404);
-            }
+            const notification = this.clearMyChat(role);
 
             this.broadcast({
-                type: "deleted",
-                id: messageId
+                type: "message",
+                message: notification
             });
 
             return jsonResponse({
                 success: true,
-                message: "Message deleted."
+                message: "Chat cleared."
             });
         }
 
@@ -348,20 +349,53 @@ export class MyDurableObject extends DurableObject {
     }
 }
 
+function addCorsHeaders(request, response) {
+    const origin = request.headers.get("Origin");
+
+    const allowedOrigins = [
+        "https://alwaysconnect.pages.dev",
+        "http://127.0.0.1:8787",
+        "http://localhost:8787"
+    ];
+
+    const headers = new Headers(response.headers);
+
+    if (origin && allowedOrigins.includes(origin)) {
+        headers.set("Access-Control-Allow-Origin", origin);
+        headers.set("Vary", "Origin");
+        headers.set(
+            "Access-Control-Allow-Methods",
+            "GET, POST, DELETE, OPTIONS"
+        );
+        headers.set(
+            "Access-Control-Allow-Headers",
+            "Content-Type"
+        );
+    }
+
+    return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers
+    });
+}
+
 export default {
     async fetch(request, env) {
         const url = new URL(request.url);
 
-        // Direct health-check access.
+        // Health check.
         if (
             url.pathname === "/api/health" &&
             request.method === "GET"
         ) {
             const room = env.MY_DURABLE_OBJECT.getByName(ROOM_NAME);
-            return room.fetch(request);
+            const response = await room.fetch(request);
+
+            return addCorsHeaders(request, response);
         }
 
-        // Determine participant using the numeric URL.
+        // Identify participant from numeric route.
         const match = url.pathname.match(
             /^\/(7560|8281)(\/.*)?$/
         );
@@ -373,37 +407,44 @@ export default {
 
             const remainingPath = match[2] || "/";
 
-            // Route participant API requests.
             if (remainingPath.startsWith("/api/")) {
-                const internalUrl = new URL(request.url);
-
-                internalUrl.pathname = remainingPath;
-                internalUrl.searchParams.set("role", role);
-
                 const room = env.MY_DURABLE_OBJECT.getByName(
                     ROOM_NAME
                 );
 
-                return room.fetch(
+                const internalUrl = new URL(request.url);
+                internalUrl.pathname = remainingPath;
+                internalUrl.searchParams.set("role", role);
+
+                // Handle browser CORS preflight requests.
+                if (request.method === "OPTIONS") {
+                    return addCorsHeaders(
+                        request,
+                        new Response(null, { status: 204 })
+                    );
+                }
+
+                const response = await room.fetch(
                     new Request(internalUrl, request)
                 );
+
+                // WebSocket upgrades must be returned unchanged.
+                if (remainingPath === "/api/ws") {
+                    return response;
+                }
+
+                return addCorsHeaders(request, response);
             }
 
-            // Serve index.html for the numeric participant route.
             if (remainingPath === "/") {
-                const assetUrl = new URL("/", url);
-
                 return env.ASSETS.fetch(
-                    new Request(assetUrl, request)
+                    new Request(new URL("/", url), request)
                 );
             }
 
-            return new Response("Not Found", {
-                status: 404
-            });
+            return new Response("Not Found", { status: 404 });
         }
 
-        // Serve static assets such as CSS, JavaScript and favicon.
         return env.ASSETS.fetch(request);
     }
 };
