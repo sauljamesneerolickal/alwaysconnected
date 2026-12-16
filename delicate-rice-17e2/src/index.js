@@ -2,6 +2,12 @@
 import { DurableObject } from "cloudflare:workers";
 
 const ROOM_NAME = "alwaysconnected";
+const AI_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+const AI_MAX_HISTORY = 20;
+const AI_MAX_MESSAGE_LENGTH = 2000;
+const AI_SYSTEM_PROMPT =
+    "You are AlwaysConnect.ai, a helpful, concise, and clear AI assistant. " +
+    "Respond directly and accurately. Never claim access to private conversations or external user accounts.";
 
 function jsonResponse(data, status = 200) {
     return Response.json(data, {
@@ -467,6 +473,132 @@ function addCorsHeaders(request, response) {
     });
 }
 
+function sanitizeAiMessages(rawMessages) {
+    if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
+        return null;
+    }
+
+    const trimmedHistory = rawMessages.slice(-AI_MAX_HISTORY);
+    const sanitized = [];
+
+    for (const entry of trimmedHistory) {
+        if (!entry || typeof entry !== "object") {
+            return null;
+        }
+
+        const role = entry.role;
+        if (role !== "user" && role !== "assistant") {
+            return null;
+        }
+
+        if (typeof entry.content !== "string") {
+            return null;
+        }
+
+        const content = entry.content.trim();
+        if (!content || content.length > AI_MAX_MESSAGE_LENGTH) {
+            return null;
+        }
+
+        sanitized.push({ role, content });
+    }
+
+    if (
+        sanitized.length === 0 ||
+        sanitized[sanitized.length - 1].role !== "user"
+    ) {
+        return null;
+    }
+
+    return sanitized;
+}
+
+function extractAiReply(aiResult) {
+    if (!aiResult || typeof aiResult !== "object") {
+        return "";
+    }
+
+    if (typeof aiResult.response === "string") {
+        return aiResult.response.trim();
+    }
+
+    const choiceContent = aiResult.choices?.[0]?.message?.content;
+    if (typeof choiceContent === "string") {
+        return choiceContent.trim();
+    }
+
+    return "";
+}
+
+async function handleAiChat(request, env) {
+    if (!env.AI) {
+        return jsonResponse({
+            success: false,
+            error: "Workers AI binding is not configured."
+        }, 503);
+    }
+
+    let body;
+    try {
+        body = await request.json();
+    } catch {
+        return jsonResponse({
+            success: false,
+            error: "Invalid JSON request body."
+        }, 400);
+    }
+
+    const rawMessages = Array.isArray(body?.messages)
+        ? body.messages
+        : typeof body?.message === "string"
+            ? [{ role: "user", content: body.message }]
+            : null;
+
+    const messages = sanitizeAiMessages(rawMessages);
+    if (!messages) {
+        return jsonResponse({
+            success: false,
+            error: "Provide 1–20 non-empty user/assistant messages (up to 2000 characters each), ending with a user message."
+        }, 400);
+    }
+
+    try {
+        const aiResult = await env.AI.run(AI_MODEL, {
+            messages: [
+                { role: "system", content: AI_SYSTEM_PROMPT },
+                ...messages
+            ],
+            max_tokens: 1024
+        });
+
+        const reply = extractAiReply(aiResult);
+        if (!reply) {
+            return jsonResponse({
+                success: false,
+                error: "AI service returned an empty response."
+            }, 502);
+        }
+
+        return jsonResponse({
+            success: true,
+            reply,
+            model: AI_MODEL
+        });
+    } catch (error) {
+        console.error("Workers AI request failed:", error?.message || error);
+
+        const msg = String(error?.message || "");
+        const isQuotaOrRateLimit = /rate|quota|limit|429|neurons/i.test(msg);
+
+        return jsonResponse({
+            success: false,
+            error: isQuotaOrRateLimit
+                ? "AI usage limit or rate limit reached. Please try again later."
+                : "Unable to generate AI response right now."
+        }, isQuotaOrRateLimit ? 429 : 502);
+    }
+}
+
 export default {
     async fetch(request, env) {
         const url = new URL(request.url);
@@ -480,6 +612,29 @@ export default {
             const response = await room.fetch(request);
 
             return addCorsHeaders(request, response);
+        }
+
+        // AlwaysConnect.ai live chat endpoint powered by Cloudflare Workers AI.
+        if (url.pathname === "/api/ai/chat") {
+            if (request.method === "OPTIONS") {
+                return addCorsHeaders(
+                    request,
+                    new Response(null, { status: 204 })
+                );
+            }
+
+            if (request.method === "POST") {
+                const response = await handleAiChat(request, env);
+                return addCorsHeaders(request, response);
+            }
+
+            return addCorsHeaders(
+                request,
+                jsonResponse({
+                    success: false,
+                    error: "Method not allowed."
+                }, 405)
+            );
         }
 
         // Identify participant from numeric route.
@@ -525,19 +680,17 @@ export default {
 
             if (remainingPath === "/") {
                 return env.ASSETS.fetch(
-                    new Request(new URL("/", url), request)
+                    new Request(new URL("/chat", url), request)
                 );
             }
 
             return new Response("Not Found", { status: 404 });
         }
 
-        // The public homepage and unknown paths use the static landing page.
-        // Participant routes above retain their dedicated chat interface.
+        // The public homepage and unknown paths serve AlwaysConnect.ai (index.html).
+        // Participant routes above retain their dedicated chat interface (chat.html).
         if (url.pathname === "/") {
-            return env.ASSETS.fetch(
-                new Request(new URL("/landing.html", url), request)
-            );
+            return env.ASSETS.fetch(request);
         }
 
         const assetResponse = await env.ASSETS.fetch(request);
@@ -547,7 +700,7 @@ export default {
         }
 
         return env.ASSETS.fetch(
-            new Request(new URL("/landing.html", url), request)
+            new Request(new URL("/", url), request)
         );
     }
 };

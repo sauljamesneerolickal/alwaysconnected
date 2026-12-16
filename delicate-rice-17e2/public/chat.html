@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#ffffff">
+    <title>AlwaysConnected - Private Chat</title>
+    <link rel="stylesheet" href="/style.css">
+    <script src="/app.js" defer></script>
+</head>
+<body>
+
+    <main class="chat-container">
+
+        <header class="chat-header">
+            <div class="brand">
+                <div>
+                    <h1>Always connected</h1>
+                </div>
+            </div>
+
+            <div class="connection">
+                <span class="status-dot"></span>
+                <span>Connecting...</span>
+            </div>
+        </header>
+
+        <section class="conversation">
+            <div class="welcome-message">
+                <div class="welcome-icon">♡</div>
+                <h2>You're connected.</h2>
+                <p>A little place for us to stay in touch.</p>
+            </div>
+        </section>
+
+        <footer class="chat-footer">
+            <form class="message-form">
+                <input
+                    type="text"
+                    placeholder="Write a message..."
+                    aria-label="Write a message"
+                    autocomplete="off"
+                    maxlength="2000"
+                    required
+                >
+
+                <button type="submit" aria-label="Send message">
+                    ➤
+                </button>
+            </form>
+        </footer>
+
+    </main>
+
+</body>
+</html>

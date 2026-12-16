@@ -1,7 +1,13 @@
 (() => {
-    const STORAGE_KEY = "alwaysconnect-ai-demo-session-v1";
+    const STORAGE_KEY = "alwaysconnect-ai-session-v1";
     const MAX_MESSAGES = 15;
     const MAX_LENGTH = 2000;
+
+    const workerBase =
+        window.location.hostname === "localhost" ||
+        window.location.hostname === "127.0.0.1"
+            ? window.location.origin
+            : "https://alwaysconnected.alwaysconnected.workers.dev";
 
     const list = document.querySelector("[data-message-list]");
     const emptyState = document.querySelector("[data-empty-state]");
@@ -11,9 +17,13 @@
     const usage = document.querySelector("[data-usage]");
     const characterCount = document.querySelector("[data-character-count]");
     const limitNotice = document.querySelector("[data-limit-notice]");
+    const statusText = document.querySelector("[data-status-text]");
     const newChatButtons = document.querySelectorAll("[data-new-chat]");
 
     let messages = loadSession();
+    let isLoading = false;
+    let errorMessage = "";
+    let sessionEpoch = 0;
 
     function loadSession() {
         try {
@@ -50,16 +60,34 @@
 
         usage.textContent = `Messages remaining: ${remaining} / ${MAX_MESSAGES}`;
         characterCount.textContent = `${input.value.length.toLocaleString()} / ${MAX_LENGTH.toLocaleString()}`;
-        input.disabled = atLimit;
-        sendButton.disabled = atLimit;
+        input.disabled = atLimit || isLoading;
+        sendButton.disabled = atLimit || isLoading;
+        sendButton.textContent = isLoading ? "..." : "Send";
+
+        if (statusText) {
+            statusText.textContent = isLoading ? "Thinking..." : "AI assistant";
+        }
+
         input.placeholder = atLimit
             ? "Message limit reached — start a new chat"
-            : "Message AlwaysConnect.ai";
+            : isLoading
+                ? "Waiting for response..."
+                : "Message AlwaysConnect.ai";
 
-        limitNotice.hidden = !atLimit;
-        limitNotice.textContent = atLimit
-            ? "This demonstration session has reached its 15-message limit. Select New chat to start again."
-            : "";
+        if (errorMessage) {
+            limitNotice.hidden = false;
+            limitNotice.classList.add("is-error");
+            limitNotice.textContent = errorMessage;
+        } else if (atLimit) {
+            limitNotice.hidden = false;
+            limitNotice.classList.remove("is-error");
+            limitNotice.textContent =
+                "This session has reached its 15-message limit. Select New chat to start again.";
+        } else {
+            limitNotice.hidden = true;
+            limitNotice.classList.remove("is-error");
+            limitNotice.textContent = "";
+        }
     }
 
     function resizeInput() {
@@ -77,7 +105,7 @@
         if (message.role === "assistant") {
             const label = document.createElement("span");
             label.className = "message-label";
-            label.textContent = "AlwaysConnect.ai · simulated";
+            label.textContent = "AlwaysConnect.ai";
             bubble.appendChild(label);
         }
 
@@ -99,88 +127,69 @@
         });
     }
 
-    function previousUserMessage() {
-        return [...messages].reverse().find(message => message.role === "user")?.content || "";
-    }
-
-    function topicFrom(message) {
-        const words = message
-            .replace(/[^a-z0-9\s-]/gi, " ")
-            .split(/\s+/)
-            .filter(word => word.length > 3)
-            .filter(word => !["this", "that", "with", "about", "would", "could", "should", "please", "there", "what", "when", "where", "which"].includes(word.toLowerCase()));
-
-        return words.slice(0, 3).join(" ") || "that";
-    }
-
-    function choose(options, index) {
-        return options[index % options.length];
-    }
-
-    function simulatedResponse(message, previousMessage) {
-        const text = message.trim();
-        const lower = text.toLowerCase();
-        const prior = previousMessage;
-        const count = userMessageCount();
-        const topic = topicFrom(text);
-        const isFollowUp = /\b(that|this|it|more|example|elaborate|why|how so|what about)\b/.test(lower) && prior;
-
-        if (/^(hi|hello|hey|good morning|good afternoon|good evening)\b/.test(lower)) {
-            return choose([
-                "Hello! This is a simulated AlwaysConnect.ai reply. What would you like to explore?",
-                "Hi there. I can help you think through a question, outline an idea, or suggest a next step — as a local demonstration.",
-                "Welcome. Tell me what is on your mind, and I’ll provide a simulated conversational response."
-            ], count);
-        }
-
-        if (/\b(thanks|thank you|thx)\b/.test(lower)) {
-            return choose([
-                "You’re welcome. Is there another part you’d like to think through?",
-                "Glad that helped. You can continue with a follow-up or begin a new topic.",
-                "Any time. What would be most useful to explore next?"
-            ], count);
-        }
-
-        if (/\b(should i|recommend|suggestion|suggest|idea|advice|best way)\b/.test(lower)) {
-            return `A practical way to approach ${topic} is to start with the smallest useful step, observe what changes, and then adjust. What outcome matters most to you?`;
-        }
-
-        if (isFollowUp) {
-            return `Building on your earlier point about “${topicFrom(prior)},” a useful next detail would be the goal or constraint you want to optimize for. That would make the explanation more specific.`;
-        }
-
-        if (text.endsWith("?") || /\b(how|what|why|when|where|who|can you|could you|explain)\b/.test(lower)) {
-            return `A concise way to think about ${topic} is to identify the goal, the available information, and the next decision. If you share the context you care about most, I can offer a more focused simulated answer.`;
-        }
-
-        return choose([
-            `I understand. You mentioned ${topic}; one helpful next step is to clarify what you want to achieve before choosing an approach.`,
-            `That makes sense. For ${topic}, it can help to separate the immediate action from the longer-term goal.`,
-            `Thanks for sharing that. If you would like, we can turn your thought about ${topic} into a short plan or a clearer question.`
-        ], count);
-    }
-
-    function submitMessage() {
+    async function submitMessage() {
         const content = input.value.trim();
 
-        if (!content || remainingMessages() === 0) return;
+        if (!content || isLoading || remainingMessages() === 0) return;
 
-        const priorMessage = previousUserMessage();
+        const currentEpoch = sessionEpoch;
         const userMessage = { role: "user", content };
+
+        errorMessage = "";
         messages.push(userMessage);
-        messages.push({
-            role: "assistant",
-            content: simulatedResponse(content, priorMessage)
-        });
         saveSession();
 
         input.value = "";
         resizeInput();
+        isLoading = true;
         renderConversation();
-        input.focus();
+
+        try {
+            const response = await fetch(`${workerBase}/api/ai/chat`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({ messages })
+            });
+
+            const data = await response.json().catch(() => null);
+
+            if (currentEpoch !== sessionEpoch) return;
+
+            if (!response.ok || !data?.success || typeof data.reply !== "string") {
+                throw new Error(data?.error || "Unable to get a response right now.");
+            }
+
+            messages.push({
+                role: "assistant",
+                content: data.reply
+            });
+            saveSession();
+        } catch (error) {
+            if (currentEpoch !== sessionEpoch) return;
+
+            console.error("AI chat request failed:", error);
+            if (messages[messages.length - 1] === userMessage) {
+                messages.pop();
+                saveSession();
+                input.value = content;
+                resizeInput();
+            }
+            errorMessage = error?.message || "Unable to reach AlwaysConnect.ai right now.";
+        } finally {
+            if (currentEpoch === sessionEpoch) {
+                isLoading = false;
+                renderConversation();
+                input.focus();
+            }
+        }
     }
 
     function startNewChat() {
+        sessionEpoch += 1;
+        isLoading = false;
+        errorMessage = "";
         messages = [];
         sessionStorage.removeItem(STORAGE_KEY);
         input.value = "";
@@ -195,6 +204,7 @@
     });
 
     input.addEventListener("input", () => {
+        if (errorMessage) errorMessage = "";
         resizeInput();
         updateComposer();
     });

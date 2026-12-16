@@ -8,9 +8,11 @@
 	"main": "src/index.js",
 	"compatibility_date": "2026-12-08",
 	"assets": {
-    "directory": "./public",
-    "binding": "ASSETS",
-    "run_worker_first": true
+		"directory": "./public",
+		"binding": "ASSETS"
+	},
+	"ai": {
+		"binding": "AI"
 	},
 	"durable_objects": {
 		"bindings": [

@@ -1,57 +1,61 @@
-
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#ffffff">
-    <title>AlwaysConnected - Private Chat</title>
-    <link rel="stylesheet" href="/style.css">
-    <script src="/app.js" defer></script>
+    <title>AlwaysConnect.ai</title>
+    <link rel="stylesheet" href="/landing.css">
+    <script src="/landing.js" defer></script>
 </head>
-<body>
 
-    <main class="chat-container">
+<body class="demo-page">
+    <div class="app-shell">
+        <aside class="sidebar" aria-label="AlwaysConnect.ai navigation">
+            <a class="wordmark" href="/">AlwaysConnect<span>.ai</span></a>
+            <button class="new-chat-button" type="button" data-new-chat>+ New chat</button>
 
-        <header class="chat-header">
-            <div class="brand">
+            <div class="sidebar-section">
+                <p>Current session</p>
+                <span class="session-label">AI conversation</span>
+            </div>
+
+            <p class="sidebar-note">Powered by Cloudflare Workers AI. Your session stays in this browser tab until you start a new chat.</p>
+        </aside>
+
+        <main class="conversation-app">
+            <header class="app-header">
                 <div>
-                    <h1>Always connected</h1>
+                    <p class="header-title">AlwaysConnect.ai</p>
+                    <p class="header-subtitle" data-status-text>AI assistant</p>
                 </div>
-            </div>
+                <button class="header-new-chat" type="button" data-new-chat>New chat</button>
+            </header>
 
-            <div class="connection">
-                <span class="status-dot"></span>
-                <span>Connecting...</span>
-            </div>
-        </header>
+            <section class="conversation" aria-live="polite" aria-label="AI conversation">
+                <div class="empty-state" data-empty-state>
+                    <h1>How can I help?</h1>
+                    <p>Ask a question, draft an idea, or continue a multi-turn conversation with AlwaysConnect.ai.</p>
+                </div>
+                <div class="message-list" data-message-list></div>
+            </section>
 
-        <section class="conversation">
-            <div class="welcome-message">
-                <div class="welcome-icon">♡</div>
-                <h2>You're connected.</h2>
-                <p>A little place for us to stay in touch.</p>
-            </div>
-        </section>
-
-        <footer class="chat-footer">
-            <form class="message-form">
-                <input
-                    type="text"
-                    placeholder="Write a message..."
-                    aria-label="Write a message"
-                    autocomplete="off"
-                    maxlength="2000"
-                    required
-                >
-
-                <button type="submit" aria-label="Send message">
-                    ➤
-                </button>
-            </form>
-        </footer>
-
-    </main>
-
+            <footer class="composer-area">
+                <p class="limit-notice" data-limit-notice hidden></p>
+                <form class="composer" data-composer>
+                    <label class="sr-only" for="demo-message">Message AlwaysConnect.ai</label>
+                    <textarea id="demo-message" data-input rows="1" maxlength="2000" placeholder="Message AlwaysConnect.ai" autocomplete="off"></textarea>
+                    <button type="submit" data-send-button aria-label="Send message">Send</button>
+                </form>
+                <div class="composer-meta">
+                    <span data-usage>Messages remaining: 15 / 15</span>
+                    <span data-character-count>0 / 2,000</span>
+                </div>
+                <p class="disclaimer">AlwaysConnect.ai uses Cloudflare Workers AI and may make mistakes. Avoid sharing sensitive information.</p>
+            </footer>
+        </main>
+    </div>
 </body>
+
 </html>
