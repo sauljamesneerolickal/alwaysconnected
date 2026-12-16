@@ -43,36 +43,32 @@ export class MyDurableObject extends DurableObject {
                     recipient_id TEXT NOT NULL,
                     content TEXT NOT NULL
                         CHECK (length(content) BETWEEN 1 AND 2000),
-                    message_type TEXT NOT NULL DEFAULT 'message'
-                        CHECK (message_type IN ('message', 'system')),
                     created_at INTEGER NOT NULL,
                     read_at INTEGER,
                     FOREIGN KEY (sender_id) REFERENCES participants(id),
                     FOREIGN KEY (recipient_id) REFERENCES participants(id)
                 );
 
-                CREATE TABLE IF NOT EXISTS chat_clears (
+                CREATE INDEX IF NOT EXISTS idx_messages_created_at
+                ON messages(created_at);
+
+                CREATE TABLE IF NOT EXISTS participant_state (
                     participant_id TEXT PRIMARY KEY,
-                    cleared_at INTEGER NOT NULL,
+                    cleared_at INTEGER NOT NULL DEFAULT 0,
                     FOREIGN KEY (participant_id) REFERENCES participants(id)
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_messages_created_at
-                ON messages(created_at);
+                CREATE TABLE IF NOT EXISTS system_notifications (
+                    id TEXT PRIMARY KEY,
+                    recipient_id TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    FOREIGN KEY (recipient_id) REFERENCES participants(id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_system_notifications_recipient_created
+                ON system_notifications(recipient_id, created_at);
             `);
-
-            // Add the message type to databases created before Clear My Chat.
-            const columns = sql.exec("PRAGMA table_info(messages);").toArray();
-            const hasMessageType = columns.some(
-                column => column.name === "message_type"
-            );
-
-            if (!hasMessageType) {
-                sql.exec(`
-                    ALTER TABLE messages
-                    ADD COLUMN message_type TEXT NOT NULL DEFAULT 'message';
-                `);
-            }
 
             // Initialize participants if they do not already exist.
             // Existing participant records are preserved.
@@ -99,7 +95,47 @@ export class MyDurableObject extends DurableObject {
                 crypto.randomUUID(),
                 now
             );
+
+            sql.exec(`
+                INSERT OR IGNORE INTO participant_state
+                    (participant_id, cleared_at)
+                VALUES (?, 0);
+            `, "owner");
+
+            sql.exec(`
+                INSERT OR IGNORE INTO participant_state
+                    (participant_id, cleared_at)
+                VALUES (?, 0);
+            `, "recipient");
+
+            const latest = sql.exec(`
+                SELECT MAX(ts) AS max_ts FROM (
+                    SELECT COALESCE(MAX(created_at), 0) AS ts FROM messages
+                    UNION ALL
+                    SELECT COALESCE(MAX(created_at), 0) AS ts FROM system_notifications
+                    UNION ALL
+                    SELECT COALESCE(MAX(cleared_at), 0) AS ts FROM participant_state
+                );
+            `).one();
+
+            this.lastTimestamp = latest?.max_ts ?? 0;
         });
+    }
+
+    nextTimestamp() {
+        const now = Date.now();
+        this.lastTimestamp = Math.max(now, this.lastTimestamp + 1);
+        return this.lastTimestamp;
+    }
+
+    getParticipantClearedAt(participantId) {
+        const row = this.ctx.storage.sql.exec(`
+            SELECT cleared_at
+            FROM participant_state
+            WHERE participant_id = ?;
+        `, participantId).toArray()[0];
+
+        return row ? row.cleared_at : 0;
     }
 
     getMessages(role) {
@@ -109,56 +145,40 @@ export class MyDurableObject extends DurableObject {
             throw new Error("Invalid participant");
         }
 
-        return this.ctx.storage.sql.exec(`
-            SELECT id, sender_id, recipient_id, content, message_type, created_at
+        const clearedAt = this.getParticipantClearedAt(participantId);
+
+        const items = this.ctx.storage.sql.exec(`
+            SELECT
+                id,
+                sender_id,
+                recipient_id,
+                content,
+                created_at,
+                'message' AS type,
+                0 AS sort_kind,
+                rowid AS sort_rowid
             FROM messages
-            WHERE created_at > COALESCE(
-                (SELECT cleared_at FROM chat_clears WHERE participant_id = ?),
-                0
-            )
-            AND (
-                message_type = 'message'
-                OR recipient_id = ?
-            )
-            ORDER BY created_at ASC;
-        `, participantId, participantId).toArray();
-    }
+            WHERE created_at > ?
+            UNION ALL
+            SELECT
+                id,
+                NULL AS sender_id,
+                recipient_id,
+                content,
+                created_at,
+                'system' AS type,
+                1 AS sort_kind,
+                rowid AS sort_rowid
+            FROM system_notifications
+            WHERE recipient_id = ?
+              AND created_at > ?
+            ORDER BY created_at ASC, sort_kind ASC, sort_rowid ASC;
+        `, clearedAt, participantId, clearedAt).toArray();
 
-    getNextTimestamp() {
-        const newestMessage = this.ctx.storage.sql.exec(`
-            SELECT MAX(created_at) AS latest FROM messages;
-        `).one();
-
-        return Math.max(
-            Date.now(),
-            Number(newestMessage.latest || 0) + 1
-        );
-    }
-
-    createMessage(senderId, recipientId, content, messageType = "message") {
-        const message = {
-            id: crypto.randomUUID(),
-            sender_id: senderId,
-            recipient_id: recipientId,
-            content,
-            message_type: messageType,
-            created_at: this.getNextTimestamp()
+        return {
+            clearedAt,
+            messages: items.map(({ sort_kind, sort_rowid, ...item }) => item)
         };
-
-        this.ctx.storage.sql.exec(`
-            INSERT INTO messages
-                (id, sender_id, recipient_id, content, message_type, created_at)
-            VALUES (?, ?, ?, ?, ?, ?);
-        `,
-            message.id,
-            message.sender_id,
-            message.recipient_id,
-            message.content,
-            message.message_type,
-            message.created_at
-        );
-
-        return message;
     }
 
     sendMessage(role, content) {
@@ -171,34 +191,77 @@ export class MyDurableObject extends DurableObject {
         const recipientId =
             senderId === "owner" ? "recipient" : "owner";
 
-        return this.createMessage(senderId, recipientId, content);
+        const message = {
+            id: crypto.randomUUID(),
+            type: "message",
+            sender_id: senderId,
+            recipient_id: recipientId,
+            content,
+            created_at: this.nextTimestamp()
+        };
+
+        this.ctx.storage.sql.exec(`
+            INSERT INTO messages
+                (id, sender_id, recipient_id, content, created_at)
+            VALUES (?, ?, ?, ?, ?);
+        `,
+            message.id,
+            message.sender_id,
+            message.recipient_id,
+            message.content,
+            message.created_at
+        );
+
+        return message;
     }
 
-    clearMyChat(role) {
+    clearChat(role) {
         const participantId = getParticipant(role);
 
         if (!participantId) {
             throw new Error("Invalid participant");
         }
 
-        const clearedAt = this.getNextTimestamp();
-
-        this.ctx.storage.sql.exec(`
-            INSERT INTO chat_clears (participant_id, cleared_at)
-            VALUES (?, ?)
-            ON CONFLICT(participant_id) DO UPDATE SET
-                cleared_at = excluded.cleared_at;
-        `, participantId, clearedAt);
-
-        const otherParticipant =
+        const otherParticipantId =
             participantId === "owner" ? "recipient" : "owner";
 
-        return this.createMessage(
-            participantId,
-            otherParticipant,
-            "The other person cleared their chat.",
-            "system"
-        );
+        const clearedAt = this.nextTimestamp();
+        const notification = {
+            id: crypto.randomUUID(),
+            type: "system",
+            sender_id: null,
+            recipient_id: otherParticipantId,
+            content: "The other person cleared their chat.",
+            created_at: this.nextTimestamp()
+        };
+
+        const sql = this.ctx.storage.sql;
+
+        this.ctx.storage.transactionSync(() => {
+            sql.exec(`
+                INSERT INTO participant_state (participant_id, cleared_at)
+                VALUES (?, ?)
+                ON CONFLICT(participant_id) DO UPDATE SET
+                    cleared_at = excluded.cleared_at;
+            `, participantId, clearedAt);
+
+            sql.exec(`
+                INSERT INTO system_notifications
+                    (id, recipient_id, content, created_at)
+                VALUES (?, ?, ?, ?);
+            `,
+                notification.id,
+                notification.recipient_id,
+                notification.content,
+                notification.created_at
+            );
+        });
+
+        return {
+            clearedAt,
+            otherParticipantId,
+            notification
+        };
     }
 
     broadcast(data) {
@@ -209,6 +272,18 @@ export class MyDurableObject extends DurableObject {
                 socket.send(payload);
             } catch (error) {
                 console.error("WebSocket broadcast failed:", error);
+            }
+        }
+    }
+
+    broadcastTo(targetRole, data) {
+        const payload = JSON.stringify(data);
+
+        for (const socket of this.ctx.getWebSockets(targetRole)) {
+            try {
+                socket.send(payload);
+            } catch (error) {
+                console.error("WebSocket targeted broadcast failed:", error);
             }
         }
     }
@@ -239,14 +314,17 @@ export class MyDurableObject extends DurableObject {
             }, 403);
         }
 
-        // Retrieve conversation history.
+        // Retrieve conversation history visible to this participant.
         if (
             url.pathname === "/api/messages" &&
             request.method === "GET"
         ) {
+            const { clearedAt, messages } = this.getMessages(role);
+
             return jsonResponse({
                 success: true,
-                messages: this.getMessages(role)
+                clearedAt,
+                messages
             });
         }
 
@@ -292,25 +370,34 @@ export class MyDurableObject extends DurableObject {
             }
         }
 
-        // Clear only this participant's view of the shared conversation.
+        // Clear this participant's own chat view without deleting shared records.
         if (
-            url.pathname === "/api/chat" &&
-            request.method === "DELETE"
+            url.pathname === "/api/chat/clear" &&
+            request.method === "POST"
         ) {
-            const notification = this.clearMyChat(role);
+            const {
+                clearedAt,
+                otherParticipantId,
+                notification
+            } = this.clearChat(role);
 
-            this.broadcast({
-                type: "message",
-                message: notification
+            this.broadcastTo(role, {
+                type: "chat_cleared",
+                clearedAt
+            });
+
+            this.broadcastTo(otherParticipantId, {
+                type: "system_notification",
+                notification
             });
 
             return jsonResponse({
                 success: true,
-                message: "Chat cleared."
+                clearedAt
             });
         }
 
-        // Establish a real-time WebSocket connection.
+        // Establish a real-time WebSocket connection tagged by participant role.
         if (url.pathname === "/api/ws") {
             if (
                 request.headers.get("Upgrade")?.toLowerCase() !==
@@ -326,7 +413,7 @@ export class MyDurableObject extends DurableObject {
             const client = pair[0];
             const server = pair[1];
 
-            this.ctx.acceptWebSocket(server);
+            this.ctx.acceptWebSocket(server, [role]);
 
             return new Response(null, {
                 status: 101,

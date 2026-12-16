@@ -9,7 +9,10 @@
             : null;
 
     const workerBase =
-        "https://alwaysconnected.alwaysconnected.workers.dev";
+        window.location.hostname === "localhost" ||
+        window.location.hostname === "127.0.0.1"
+            ? window.location.origin
+            : "https://alwaysconnected.alwaysconnected.workers.dev";
 
     const apiBase = `${workerBase}${path}/api`;
 
@@ -41,9 +44,9 @@
     const clearButton = document.createElement("button");
 
     clearButton.type = "button";
-    clearButton.className = "clear-my-chat";
-    clearButton.innerHTML = "<span aria-hidden=\"true\">⌫</span> Clear My Chat";
-    clearButton.title = "Clear this chat from your screen";
+    clearButton.className = "clear-chat";
+    clearButton.textContent = "Clear My Chat";
+    clearButton.title = "Clear your chat history";
     clearButton.setAttribute("aria-label", "Clear My Chat");
 
     clearButton.addEventListener(
@@ -66,9 +69,12 @@
     let socket;
     let reconnectTimer;
     let manuallyClosed = false;
+    let hasConnectedOnce = false;
     const renderedIds = new Set();
     let feedbackTimer;
     let lastRenderedSender = null;
+    let lastClearedAt = 0;
+    let loadGeneration = 0;
 
     function showFeedback(message, type = "info", persistent = false) {
         clearTimeout(feedbackTimer);
@@ -108,55 +114,111 @@
     }
 
     function renderMessage(message) {
-        if (renderedIds.has(message.id)) return;
-
-        const isSystemMessage = message.message_type === "system";
-
-        // System messages belong only to their intended recipient.
-        if (isSystemMessage && message.recipient_id !== role) return;
+        if (!message || renderedIds.has(message.id)) return;
+        if ((message.created_at ?? 0) <= lastClearedAt) return;
 
         renderedIds.add(message.id);
 
         const isSent = message.sender_id === role;
 
         const wrapper = document.createElement("div");
-        wrapper.className = isSystemMessage
-            ? "system-notification"
-            : `message ${isSent ? "sent" : "received"}`;
-        if (
-            !isSystemMessage &&
-            lastRenderedSender &&
-            lastRenderedSender !== message.sender_id
-        ) {
+        wrapper.className = `message ${isSent ? "sent" : "received"}`;
+        if (lastRenderedSender && lastRenderedSender !== message.sender_id) {
             wrapper.classList.add("sender-change");
         }
         wrapper.dataset.messageId = message.id;
+        wrapper.dataset.createdAt = String(message.created_at ?? 0);
+        wrapper.dataset.senderId = message.sender_id;
 
         const bubble = document.createElement("div");
-        bubble.className = isSystemMessage
-            ? "system-notification-content"
-            : "bubble";
+        bubble.className = "bubble";
 
         const content = document.createElement("div");
         content.textContent = message.content;
 
-        if (!isSystemMessage) {
-            const timestamp = document.createElement("span");
-            timestamp.className = "timestamp";
-            timestamp.textContent = formatTime(message.created_at);
-            bubble.append(content, timestamp);
-        } else {
-            bubble.append(content);
-        }
+        const timestamp = document.createElement("span");
+        timestamp.className = "timestamp";
+        timestamp.textContent = formatTime(message.created_at);
 
+        bubble.append(content, timestamp);
         wrapper.appendChild(bubble);
         messagesContainer.appendChild(wrapper);
-        lastRenderedSender = isSystemMessage ? null : message.sender_id;
+        lastRenderedSender = message.sender_id;
 
         conversation.scrollTop = conversation.scrollHeight;
     }
 
+    function renderSystemNotification(notification) {
+        if (!notification || renderedIds.has(notification.id)) return;
+        if (notification.recipient_id && notification.recipient_id !== role) {
+            return;
+        }
+        if ((notification.created_at ?? 0) <= lastClearedAt) return;
+
+        renderedIds.add(notification.id);
+
+        const wrapper = document.createElement("div");
+        wrapper.className = "system-notification";
+        wrapper.dataset.messageId = notification.id;
+        wrapper.dataset.createdAt = String(notification.created_at ?? 0);
+        wrapper.setAttribute("role", "status");
+
+        const pill = document.createElement("div");
+        pill.className = "system-notification-pill";
+
+        const text = document.createElement("span");
+        text.className = "system-notification-text";
+        text.textContent = notification.content;
+
+        const timestamp = document.createElement("span");
+        timestamp.className = "system-notification-time";
+        timestamp.textContent = formatTime(notification.created_at);
+
+        pill.append(text, timestamp);
+        wrapper.appendChild(pill);
+        messagesContainer.appendChild(wrapper);
+        lastRenderedSender = null;
+
+        conversation.scrollTop = conversation.scrollHeight;
+    }
+
+    function renderTimelineItem(item) {
+        if (item.type === "system") {
+            renderSystemNotification(item);
+            return;
+        }
+
+        renderMessage(item);
+    }
+
+    function clearLocalView(clearedAt = 0) {
+        if (clearedAt > 0) {
+            lastClearedAt = Math.max(lastClearedAt, clearedAt);
+
+            for (const element of Array.from(messagesContainer.children)) {
+                const createdAt = Number(element.dataset.createdAt || 0);
+                if (createdAt <= lastClearedAt) {
+                    if (element.dataset.messageId) {
+                        renderedIds.delete(element.dataset.messageId);
+                    }
+                    element.remove();
+                }
+            }
+
+            const lastElement = messagesContainer.lastElementChild;
+            lastRenderedSender = lastElement?.dataset.senderId || null;
+        } else {
+            messagesContainer.innerHTML = "";
+            renderedIds.clear();
+            lastRenderedSender = null;
+        }
+
+        hideFeedback();
+    }
+
     async function loadMessages() {
+        const currentGeneration = ++loadGeneration;
+
         messagesContainer.innerHTML = `
             <div class="message-loader" role="status">
                 <span class="loader-dot"></span>
@@ -173,15 +235,20 @@
 
             const data = await response.json();
 
+            if (currentGeneration !== loadGeneration) return;
+
+            lastClearedAt = Math.max(lastClearedAt, data.clearedAt || 0);
             messagesContainer.innerHTML = "";
             renderedIds.clear();
             lastRenderedSender = null;
 
-            data.messages.forEach(renderMessage);
+            data.messages.forEach(renderTimelineItem);
 
             conversation.scrollTop = conversation.scrollHeight;
             hideFeedback();
         } catch (error) {
+            if (currentGeneration !== loadGeneration) return;
+
             console.error(error);
             setConnectionStatus(false, "Unable to load messages");
             messagesContainer.innerHTML = "";
@@ -237,15 +304,12 @@
 
     async function clearMyChat() {
         clearButton.disabled = true;
-        messagesContainer.innerHTML = "";
-        renderedIds.clear();
-        lastRenderedSender = null;
-        hideFeedback();
+        loadGeneration += 1;
 
         try {
             const response = await fetch(
-                `${apiBase}/chat`,
-                { method: "DELETE" }
+                `${apiBase}/chat/clear`,
+                { method: "POST" }
             );
 
             const data = await response.json();
@@ -254,10 +318,10 @@
                 throw new Error(data.error || "Unable to clear chat.");
             }
 
+            clearLocalView(data.clearedAt || Date.now());
         } catch (error) {
             console.error(error);
-            await loadMessages();
-            showFeedback("Unable to clear your chat.", "error");
+            showFeedback("Unable to clear chat. Please try again.", "error");
         } finally {
             clearButton.disabled = false;
         }
@@ -266,25 +330,37 @@
     function connectWebSocket() {
         clearTimeout(reconnectTimer);
 
-        const protocol = location.protocol === "https:"
-            ? "wss:"
-            : "ws:";
-
         const wsUrl = new URL(`${apiBase}/ws`);
-        wsUrl.protocol = "wss:";
+        wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
 
         socket = new WebSocket(wsUrl.toString());
 
         socket.addEventListener("open", () => {
             setConnectionStatus(true, "Connected");
+            if (hasConnectedOnce) {
+                loadMessages();
+            }
+            hasConnectedOnce = true;
         });
 
         socket.addEventListener("message", event => {
             try {
                 const data = JSON.parse(event.data);
 
-                if (data.type === "message") {
+                if (data.type === "message" && data.message) {
                     renderMessage(data.message);
+                }
+
+                if (
+                    data.type === "system_notification" &&
+                    data.notification
+                ) {
+                    renderSystemNotification(data.notification);
+                }
+
+                if (data.type === "chat_cleared") {
+                    loadGeneration += 1;
+                    clearLocalView(data.clearedAt || 0);
                 }
 
             } catch (error) {

@@ -144,24 +144,6 @@ body {
     border-bottom-right-radius: 4px;
 }
 
-.system-notification {
-    display: flex;
-    justify-content: center;
-    margin: 12px 0;
-}
-
-.system-notification-content {
-    max-width: 90%;
-    padding: 7px 11px;
-    border: 1px solid #e7dbe0;
-    border-radius: 14px;
-    background: #fbf7f8;
-    color: #7a6470;
-    font-size: 12px;
-    line-height: 1.4;
-    text-align: center;
-}
-
 .timestamp {
     display: block;
     font-size: 10px;
@@ -225,15 +207,17 @@ body {
     grid-row: 1;
 }
 
-.clear-my-chat {
+.clear-chat {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 7px;
     border: 1px solid #efc1cd;
     background: #ffffff;
     color: #bb3659;
     font-size: 12px;
     font-weight: 600;
+    white-space: nowrap;
     cursor: pointer;
     min-height: 34px;
     padding: 7px 12px;
@@ -243,21 +227,43 @@ body {
         border-color 0.2s ease, transform 0.2s ease;
 }
 
-.clear-my-chat span {
-    font-size: 16px;
-    line-height: 1;
-}
-
-.clear-my-chat:hover:not(:disabled) {
+.clear-chat:hover:not(:disabled) {
     background: #e95f83;
     color: white;
     border-color: #e95f83;
     transform: translateY(-1px);
 }
 
-.clear-my-chat:disabled {
-    opacity: 0.5;
+.clear-chat:disabled {
+    opacity: 0.6;
     cursor: wait;
+}
+
+.system-notification {
+    display: flex;
+    justify-content: center;
+    margin: 12px 0;
+}
+
+.system-notification-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 85%;
+    padding: 6px 14px;
+    border-radius: 999px;
+    background: #f5f6fa;
+    border: 1px solid #e6e8ef;
+    color: #5f6470;
+    font-size: 12px;
+    line-height: 1.4;
+    text-align: center;
+}
+
+.system-notification-time {
+    font-size: 10px;
+    opacity: 0.75;
+    white-space: nowrap;
 }
 
 .message-loader {
@@ -350,9 +356,13 @@ body {
         font-size: 16px;
     }
 
-    .clear-my-chat {
+    .clear-chat {
         min-height: 40px;
         padding-inline: 14px;
+    }
+
+    .system-notification-pill {
+        max-width: 92%;
     }
 
     .bubble {
