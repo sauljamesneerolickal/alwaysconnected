@@ -8,7 +8,10 @@
             ? "recipient"
             : null;
 
-    const apiBase = `${path}/api`;
+    const workerBase =
+        "https://alwaysconnected.alwaysconnected.workers.dev";
+
+    const apiBase = `${workerBase}${path}/api`;
 
     const conversation = document.querySelector(".conversation");
     const form = document.querySelector(".message-form");
@@ -306,9 +309,10 @@
             ? "wss:"
             : "ws:";
 
-        socket = new WebSocket(
-            `${protocol}//${location.host}${apiBase}/ws`
-        );
+        const wsUrl = new URL(`${apiBase}/ws`);
+        wsUrl.protocol = "wss:";
+
+        socket = new WebSocket(wsUrl.toString());
 
         socket.addEventListener("open", () => {
             setConnectionStatus(true, "Connected");
