@@ -232,16 +232,9 @@ export class MyDurableObject extends DurableObject {
             participantId === "owner" ? "recipient" : "owner";
 
         const clearedAt = this.nextTimestamp();
-        const notification = {
-            id: crypto.randomUUID(),
-            type: "system",
-            sender_id: null,
-            recipient_id: otherParticipantId,
-            content: "The other person cleared their chat.",
-            created_at: this.nextTimestamp()
-        };
-
         const sql = this.ctx.storage.sql;
+
+        let outcome = null;
 
         this.ctx.storage.transactionSync(() => {
             sql.exec(`
@@ -250,6 +243,112 @@ export class MyDurableObject extends DurableObject {
                 ON CONFLICT(participant_id) DO UPDATE SET
                     cleared_at = excluded.cleared_at;
             `, participantId, clearedAt);
+
+            const states = sql.exec(`
+                SELECT participant_id, cleared_at
+                FROM participant_state
+                WHERE participant_id IN ('owner', 'recipient');
+            `).toArray();
+
+            const stateMap = new Map(
+                states.map(row => [row.participant_id, row.cleared_at])
+            );
+
+            const ownerClearedAt = stateMap.get("owner") || 0;
+            const recipientClearedAt = stateMap.get("recipient") || 0;
+
+            if (ownerClearedAt > 0 && recipientClearedAt > 0) {
+                const mutualCutoff = Math.min(
+                    ownerClearedAt,
+                    recipientClearedAt
+                );
+
+                // Permanently delete messages cleared by both participants.
+                sql.exec(`
+                    DELETE FROM messages
+                    WHERE created_at <= ?;
+                `, mutualCutoff);
+
+                // Delete system notifications already cleared by their recipient.
+                sql.exec(`
+                    DELETE FROM system_notifications
+                    WHERE (recipient_id = 'owner' AND created_at <= ?)
+                       OR (recipient_id = 'recipient' AND created_at <= ?);
+                `, ownerClearedAt, recipientClearedAt);
+
+                const remaining = sql.exec(`
+                    SELECT COUNT(*) AS total FROM messages;
+                `).one();
+
+                if ((remaining?.total || 0) === 0) {
+                    sql.exec(`
+                        DELETE FROM system_notifications;
+                    `);
+
+                    sql.exec(`
+                        UPDATE participant_state
+                        SET cleared_at = 0
+                        WHERE participant_id IN ('owner', 'recipient');
+                    `);
+
+                    outcome = {
+                        clearedAt,
+                        mutual: true,
+                        fullyCleared: true,
+                        otherParticipantId,
+                        notification: null
+                    };
+                    return;
+                }
+
+                // New messages exist that only the current participant cleared;
+                // reset the other participant's clear watermark and notify them.
+                sql.exec(`
+                    UPDATE participant_state
+                    SET cleared_at = 0
+                    WHERE participant_id = ?;
+                `, otherParticipantId);
+
+                const notification = {
+                    id: crypto.randomUUID(),
+                    type: "system",
+                    sender_id: null,
+                    recipient_id: otherParticipantId,
+                    content: "The other person cleared their chat.",
+                    created_at: this.nextTimestamp()
+                };
+
+                sql.exec(`
+                    INSERT INTO system_notifications
+                        (id, recipient_id, content, created_at)
+                    VALUES (?, ?, ?, ?);
+                `,
+                    notification.id,
+                    notification.recipient_id,
+                    notification.content,
+                    notification.created_at
+                );
+
+                outcome = {
+                    clearedAt,
+                    mutual: true,
+                    fullyCleared: false,
+                    otherParticipantId,
+                    notification
+                };
+                return;
+            }
+
+            // Only one participant has cleared so far: preserve all messages
+            // and notify the other participant.
+            const notification = {
+                id: crypto.randomUUID(),
+                type: "system",
+                sender_id: null,
+                recipient_id: otherParticipantId,
+                content: "The other person cleared their chat.",
+                created_at: this.nextTimestamp()
+            };
 
             sql.exec(`
                 INSERT INTO system_notifications
@@ -261,13 +360,17 @@ export class MyDurableObject extends DurableObject {
                 notification.content,
                 notification.created_at
             );
+
+            outcome = {
+                clearedAt,
+                mutual: false,
+                fullyCleared: false,
+                otherParticipantId,
+                notification
+            };
         });
 
-        return {
-            clearedAt,
-            otherParticipantId,
-            notification
-        };
+        return outcome;
     }
 
     broadcast(data) {
@@ -376,30 +479,46 @@ export class MyDurableObject extends DurableObject {
             }
         }
 
-        // Clear this participant's own chat view without deleting shared records.
+        // Clear this participant's own chat view; permanently delete shared
+        // records once both participants have cleared.
         if (
             url.pathname === "/api/chat/clear" &&
             request.method === "POST"
         ) {
             const {
                 clearedAt,
+                mutual,
+                fullyCleared,
                 otherParticipantId,
                 notification
             } = this.clearChat(role);
 
-            this.broadcastTo(role, {
-                type: "chat_cleared",
-                clearedAt
-            });
+            if (fullyCleared) {
+                this.broadcast({
+                    type: "chat_cleared",
+                    clearedAt,
+                    mutual: true
+                });
+            } else {
+                this.broadcastTo(role, {
+                    type: "chat_cleared",
+                    clearedAt,
+                    mutual
+                });
 
-            this.broadcastTo(otherParticipantId, {
-                type: "system_notification",
-                notification
-            });
+                if (notification) {
+                    this.broadcastTo(otherParticipantId, {
+                        type: "system_notification",
+                        notification
+                    });
+                }
+            }
 
             return jsonResponse({
                 success: true,
-                clearedAt
+                clearedAt,
+                mutual,
+                fullyCleared
             });
         }
 

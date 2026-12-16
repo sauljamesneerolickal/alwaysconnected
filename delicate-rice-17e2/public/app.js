@@ -191,13 +191,13 @@
         renderMessage(item);
     }
 
-    function clearLocalView(clearedAt = 0) {
+    function clearLocalView(clearedAt = 0, resetWatermark = false) {
         if (clearedAt > 0) {
-            lastClearedAt = Math.max(lastClearedAt, clearedAt);
+            const cutoff = Math.max(lastClearedAt, clearedAt);
 
             for (const element of Array.from(messagesContainer.children)) {
                 const createdAt = Number(element.dataset.createdAt || 0);
-                if (createdAt <= lastClearedAt) {
+                if (createdAt <= cutoff) {
                     if (element.dataset.messageId) {
                         renderedIds.delete(element.dataset.messageId);
                     }
@@ -205,12 +205,17 @@
                 }
             }
 
+            lastClearedAt = resetWatermark ? 0 : cutoff;
+
             const lastElement = messagesContainer.lastElementChild;
             lastRenderedSender = lastElement?.dataset.senderId || null;
         } else {
             messagesContainer.innerHTML = "";
             renderedIds.clear();
             lastRenderedSender = null;
+            if (resetWatermark) {
+                lastClearedAt = 0;
+            }
         }
 
         hideFeedback();
@@ -237,7 +242,7 @@
 
             if (currentGeneration !== loadGeneration) return;
 
-            lastClearedAt = Math.max(lastClearedAt, data.clearedAt || 0);
+            lastClearedAt = data.clearedAt || 0;
             messagesContainer.innerHTML = "";
             renderedIds.clear();
             lastRenderedSender = null;
@@ -318,7 +323,10 @@
                 throw new Error(data.error || "Unable to clear chat.");
             }
 
-            clearLocalView(data.clearedAt || Date.now());
+            clearLocalView(
+                data.clearedAt || Date.now(),
+                Boolean(data.fullyCleared)
+            );
         } catch (error) {
             console.error(error);
             showFeedback("Unable to clear chat. Please try again.", "error");
@@ -360,7 +368,10 @@
 
                 if (data.type === "chat_cleared") {
                     loadGeneration += 1;
-                    clearLocalView(data.clearedAt || 0);
+                    clearLocalView(
+                        data.clearedAt || 0,
+                        Boolean(data.mutual)
+                    );
                 }
 
             } catch (error) {
