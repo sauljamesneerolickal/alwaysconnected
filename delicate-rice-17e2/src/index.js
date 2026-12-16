@@ -532,6 +532,22 @@ export default {
             return new Response("Not Found", { status: 404 });
         }
 
-        return env.ASSETS.fetch(request);
+        // The public homepage and unknown paths use the static landing page.
+        // Participant routes above retain their dedicated chat interface.
+        if (url.pathname === "/") {
+            return env.ASSETS.fetch(
+                new Request(new URL("/landing.html", url), request)
+            );
+        }
+
+        const assetResponse = await env.ASSETS.fetch(request);
+
+        if (assetResponse.status !== 404) {
+            return assetResponse;
+        }
+
+        return env.ASSETS.fetch(
+            new Request(new URL("/landing.html", url), request)
+        );
     }
 };
